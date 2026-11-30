@@ -648,6 +648,58 @@ function Invoke-Rollback($i) {
   }
 }
 
+# ─── gateway 状态自愈 ────────────────────────────────────────────────────────
+# hermes update 的第一步是 pause 各 profile 的 gateway，靠 get_running_pid_identity_strict
+# 读 gateway.pid 与 gateway.lock 两份 JSON 记录并要求彼此一致。任一份被外力写坏（实测见过
+# gateway.lock 开头的 {" 被替换成 CRLF、hermes_home 被整体小写，JSON 直接解析失败），update
+# 立刻抛 "gateway PID or lock metadata is malformed" 并中止 —— 而产物此时其实已经覆盖好了，
+# 等于白跑一趟，还得手工救。这里在 update 之前先体检：坏的那份用另一份重建。
+function Read-GatewayRecord($Path) {
+  if (-not (Test-Path $Path)) { return $null }
+  try { return (Get-Content $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop) }
+  catch { return $null }
+}
+
+function Repair-GatewayState($i) {
+  $pidPath  = Join-Path $i.Home 'gateway.pid'
+  $lockPath = Join-Path $i.Home 'gateway.lock'
+  if (-not (Test-Path $pidPath) -and -not (Test-Path $lockPath)) { return }
+
+  $recPid  = Read-GatewayRecord $pidPath
+  $recLock = Read-GatewayRecord $lockPath
+  if ($recPid -and $recLock) { return }                 # 两份都正常，什么都不做
+  $good = if ($recPid) { $recPid } elseif ($recLock) { $recLock } else { $null }
+  if (-not $good) {
+    Warn '  gateway.pid 与 gateway.lock 都读不出 JSON，跳过自愈（交给 hermes 自己重建）'
+    return
+  }
+  # 与 hermes 的写法对齐：紧凑 JSON + hermes_home 小写（对应 atomic_json_write 的格式）
+  $copy = $good | Select-Object *
+  if ($copy.PSObject.Properties.Name -contains 'hermes_home') {
+    $copy.hermes_home = "$($copy.hermes_home)".ToLower()
+  }
+  $json = $copy | ConvertTo-Json -Compress -Depth 6
+  foreach ($p in @($pidPath, $lockPath)) {
+    if (Read-GatewayRecord $p) { continue }
+    $name = Split-Path $p -Leaf
+    try {
+      if (Test-Path $p) {
+        $bak = "$p.broken-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Move-Item $p $bak -Force
+        Warn ("  {0} 记录损坏，已备份 {1} 并按另一份重建" -f $name, (Split-Path $bak -Leaf))
+      } else {
+        Warn ("  {0} 缺失，已按另一份记录重建" -f $name)
+      }
+      [IO.File]::WriteAllText($p, $json, (New-Object Text.UTF8Encoding($false)))
+    } catch {
+      Warn ("  {0} 自愈失败：{1}" -f $name, $_.Exception.Message)
+    }
+  }
+  if ((Read-GatewayRecord $pidPath) -and (Read-GatewayRecord $lockPath)) {
+    Ok '  gateway 状态已修复（update 的 pause 步骤不会再因 malformed 中止）'
+  }
+}
+
 function Assert-DesktopClosed($i) {
   if (-not $i.Desktop) { return }
   $procs = @(Get-DesktopProcesses $i)
@@ -872,6 +924,7 @@ if (-not $SkipUpdate) {
       Warn '  → hermes update 若报 ls-remote exit 128 就是这里；先 git config --global core.sshCommand "ssh -i <key>"'
     }
   }
+  Repair-GatewayState $i
   Say '── 运行 hermes update（build 段应命中 receipt 直接跳过）────────────' 'Cyan'
   $cli = if ($i.Cli) { $i.Cli } else { 'hermes' }
   & $cli update
