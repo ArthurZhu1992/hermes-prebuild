@@ -32,6 +32,7 @@ param(
   [switch]$Rollback,
   [switch]$KillDesktop,                  # 桌面在跑时直接结束它（非交互/自动化用）
   [switch]$SkipSource,                   # 跳过源码快照，交给 hermes update 自己 git fetch（需要能连 GitHub）
+  [int]$KeepBackups = 1,                 # 保留最近 N 个产物备份（0=连刚建的也删，-1=不清理）
   [string]$Proxy,                        # 例：http://127.0.0.1:7890 / socks5://10.0.0.2:1080
   [ValidateSet('auto','artifact','release')][string]$Source = 'auto',   # 产物来源通道
   [ValidateSet('auto','desktop','cli')][string]$Flavor = 'auto',        # 装的是桌面版还是纯 CLI 版
@@ -389,6 +390,26 @@ function Verify-Payload($root, $target, $i) {
 }
 
 # ─── 5. 备份 / 覆盖 / 回滚 ─────────────────────────────────────────────────
+function Prune-Backups($i, [int]$Keep) {
+  # 每次覆盖都留一个 ~495 MB 的产物备份，只增不减：跑五次就是 2.5 GB。而 -Rollback 只认
+  # 最新那一个，多余的历史备份没有任何回退价值。这里按 -KeepBackups 只留最近 N 个。
+  if ($Keep -lt 0) { return }
+  $all = @(Get-ChildItem $i.Dir -Directory -Filter '.hermes-prebuild-backup-*' -ErrorAction SilentlyContinue |
+           Sort-Object Name -Descending)
+  if (-not $all -or $all.Count -le $Keep) { return }
+  $drop = @($all | Select-Object -Skip $Keep)
+  if (-not $drop) { return }
+  foreach ($d in $drop) {
+    try {
+      Remove-Item $d.FullName -Recurse -Force -ErrorAction Stop
+      Say ("  清理旧备份 {0}" -f $d.Name) 'DarkGray'
+    } catch {
+      Warn ("  旧备份删不掉（可能被占用）：{0}" -f $d.Name)
+    }
+  }
+  Ok ("  已按 -KeepBackups {0} 清理 {1} 个旧备份" -f $Keep, $drop.Count)
+}
+
 function Backup-Current($i) {
   $bk = Join-Path $i.Dir ".hermes-prebuild-backup-$($script:StampTs)"
   New-Item -ItemType Directory -Force -Path $bk | Out-Null
@@ -937,4 +958,5 @@ if (-not $SkipUpdate) {
   Ok '已跳过 hermes update。之后手动跑：hermes update'
 }
 Say ''
+Prune-Backups $i $KeepBackups
 Say ("完成。备份目录：{0}" -f $bk) 'Cyan'
