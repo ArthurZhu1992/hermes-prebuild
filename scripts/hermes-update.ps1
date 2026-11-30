@@ -472,7 +472,7 @@ function Show-Plan($i) {
   Say ''
 }
 
-function Show-Menu {
+function Show-Menu($i) {
   Say ''
   Say '--- actions -----------------------------------------------------' 'Cyan'
   Say '  1) 只检查：当前版本 vs 目标版本，看有没有对应产物（不下载、不落地）'
@@ -481,6 +481,9 @@ function Show-Menu {
   Say '  4) 选一个具体 tag/SHA 再执行'
   Say '  5) 回滚到上一次备份'
   Say ("  6) 手动指定代理（当前：{0}）" -f $(if ($script:ProxyUrl) { $script:ProxyUrl } else { '直连' }))
+  $desk = if ($i) { @(Get-DesktopProcesses $i) } else { @() }
+  $deskNote = if ($desk.Count) { "当前 {0} 个：{1}" -f $desk.Count, ($desk.Id -join ',') } else { '当前没在运行' }
+  Say ("  7) 结束 Hermes 桌面进程（{0}）" -f $deskNote) 'Yellow'
   Say '  0) 退出'
   Say '-----------------------------------------------------------------' 'Cyan'
 }
@@ -662,7 +665,13 @@ function Assert-DesktopClosed($i) {
     Ok '已结束桌面进程'
     return
   }
-  if ($Yes) { Fail '请先退出桌面版（或加 -KillDesktop 让脚本代劳）' }
+  if ($Yes) {
+    Warn '当前是 -Yes 非交互模式，脚本不会替你结束进程（避免默默丢掉未保存内容）。'
+    Say '  要么先关掉桌面窗口，要么显式加 -KillDesktop：' 'Yellow'
+    $self = if ($PSCommandPath) { $PSCommandPath } else { '<hermes-update.ps1>' }
+    Say ("    powershell -NoProfile -ExecutionPolicy Bypass -File `"{0}`" -Ref <tag> -Yes -KillDesktop" -f $self) 'Cyan'
+    Fail '已停止（桌面进程仍在运行）'
+  }
 
   Say '    1) 我自己去关（脚本退出，关好再重跑）'
   Say '    2) 现在结束这些进程（未保存的内容会丢）'
@@ -720,15 +729,15 @@ if ($px.Url) {
 
 if ($Rollback) { Invoke-Rollback $i; return }
 if ($Diagnose) {
-  Show-Menu
+  Show-Menu $i
   return
 }
 
-# 菜单循环：选 1（只检查）/6（代理）后回到菜单，选 2/3/4 才进主流程
+# 菜单循环：选 1（只检查）/6（代理）/7（结束桌面进程）后回到菜单，选 2/3/4 才进主流程
 if (-not $Ref -and -not $Yes) {
   $go = $false
   while (-not $go) {
-    Show-Menu
+    Show-Menu $i
     $sel = Read-Answer '选择'
     if ($null -eq $sel) { Show-InputClosed; return }
     switch ($sel) {
@@ -749,6 +758,17 @@ if (-not $Ref -and -not $Yes) {
           $script:ProxyUrl = $u; Set-ProxyEnv $u
           if (-not (Test-Proxy $u)) { Warn '代理不通，仍会尝试（下载失败会报错）' }
         } else { $script:ProxyUrl = $null; Set-ProxyEnv $null; Say '  已改为直连' 'Yellow' }
+      }
+      '7' {
+        $dp = @(Get-DesktopProcesses $i)
+        if (-not $dp.Count) { Say '  桌面没在运行，无需结束' 'Yellow'; continue }
+        Say ("  结束 {0} 个 Hermes 进程（pid {1}）..." -f $dp.Count, ($dp.Id -join ',')) 'Yellow'
+        $dp | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $left = @(Get-DesktopProcesses $i)
+        if ($left.Count) {
+          Warn ("仍有 {0} 个进程没退出（pid {1}），请手动结束" -f $left.Count, ($left.Id -join ','))
+        } else { Ok '已结束桌面进程' }
       }
       '0' { return }
       default { Say '  无效选择' 'Yellow' }
