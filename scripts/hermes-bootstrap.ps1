@@ -64,4 +64,13 @@ if (-not $hit) {
 
 Write-Host ("  scripts ready: {0}" -f $dir) -ForegroundColor Green
 Write-Host ''
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'hermes-update.ps1')
+# Non-interactive path. The menu needs a readable console, and under `irm | iex` the
+# child process often hits EOF at the second prompt. Set HERMES_UPDATE_ARGS to skip it:
+#   $env:HERMES_UPDATE_ARGS = '-Ref v0.23.5 -Yes'; irm <this url> | iex
+#   $env:HERMES_UPDATE_ARGS = '-Ref v0.23.5 -Yes -KillDesktop -SkipSource'
+$extra = @()
+if ($env:HERMES_UPDATE_ARGS) {
+  $extra = @($env:HERMES_UPDATE_ARGS -split '\s+' | Where-Object { $_ })
+  if ($extra.Count) { Write-Host ("  forwarding args: {0}" -f ($extra -join ' ')) -ForegroundColor DarkGray }
+}
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'hermes-update.ps1') @extra

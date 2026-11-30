@@ -53,6 +53,58 @@ function Ok($m)  { Write-Host "  OK   $m" -ForegroundColor Green }
 function Warn($m){ Write-Host "  !!   $m" -ForegroundColor Yellow }
 function Fail($m){ Write-Host "  XX   $m" -ForegroundColor Red; exit 1 }
 
+# ─── 交互输入 ────────────────────────────────────────────────────────────────
+# 为什么不用 Read-Host：在 `irm … | iex` → `& powershell -File …` 这条启动链上，上层
+# 会话已占住 PowerShell 的输入层，第二次 Read-Host 直接返回空串；脚本遂把「读不到输入」
+# 误判成「用户没输入」，把人踢回菜单。实测复现：
+#   printf '4\n' | powershell -Command '$a=Read-Host 1; $b=Read-Host 2'   →  b 是空串
+# [Console]::ReadLine() 走原始控制台：EOF 返回 $null，用户敲空行返回 ''，两者可分，
+# 因此能给出「输入已关闭，请改用参数」这种准确提示，而不是假装用户没输入。
+function Read-Answer([string]$Prompt) {
+  Write-Host ("{0}: " -f $Prompt) -NoNewline
+  $line = $null
+  try { $line = [Console]::ReadLine() } catch { Write-Host ''; return '' }
+  if ($null -eq $line) { Write-Host ''; return $null }      # EOF：stdin 已关闭
+  return $line.Trim()
+}
+
+function Show-InputClosed {
+  Say ''
+  Warn '读不到键盘输入：当前会话的 stdin 已关闭（第二次读输入就到 EOF）。'
+  Say '  典型原因：`irm … | iex` 把脚本当表达式注入，上层会话占住了输入层。' 'Yellow'
+  Say '  绕过菜单，直接用参数跑：' 'Yellow'
+  $self = if ($PSCommandPath) { $PSCommandPath } else { '<hermes-update.ps1>' }
+  Say ("    powershell -NoProfile -ExecutionPolicy Bypass -File `"{0}`" -Ref <tag> -Yes" -f $self) 'Cyan'
+  Say '  桌面还开着就再加 -KillDesktop；只想看有没有产物就加 -CheckOnly。' 'DarkGray'
+}
+
+# ─── 原生程序调用助手 ────────────────────────────────────────────────────────
+# 踩过的坑：PowerShell（5.1 报 NativeCommandError，7.x 报 NativeCommandFailed）会把
+# 「被重定向的原生命令 stderr」包成 ErrorRecord；脚本全局 $ErrorActionPreference='Stop'
+# 时这条记录就是终止错误。而 git checkout 的 "Previous HEAD position was ..."、
+# git rev-parse 的 warning 都是正常提示 —— 于是脚本会在操作已成功的情况下被打断。
+# 这里把 stderr 落到临时文件、stdout 单独收集，从机制上绕开，同时保留退出码。
+function Invoke-Native {
+  param([Parameter(Mandatory)][scriptblock]$Command)
+  $errFile = [IO.Path]::GetTempFileName()
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out  = & $Command 2>$errFile
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $prev }
+  $err = ''
+  if (Test-Path $errFile) {
+    $err = "$(Get-Content $errFile -Raw -ErrorAction SilentlyContinue)".Trim()
+    Remove-Item $errFile -Force -ErrorAction SilentlyContinue
+  }
+  [pscustomobject]@{
+    Text     = ((@($out) | ForEach-Object { "$_" }) -join "`n").Trim()
+    Err      = $err
+    ExitCode = $code
+  }
+}
+
 # ─── 0. 代理 ────────────────────────────────────────────────────────────────
 function Get-SystemProxy {
   # 1) 环境变量优先（HTTPS_PROXY / ALL_PROXY / HTTP_PROXY，大小写都看）
@@ -190,8 +242,8 @@ function Get-Token {
     if ($v) { return $v.Trim() }
   }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
-    $t = & gh auth token 2>$null
-    if ($t) { return ("$t").Trim() }
+    $t = (Invoke-Native { & gh auth token }).Text
+    if ($t) { return $t }
   }
   return ''      # 没有也能用：release 通道匿名可下，公开 API 匿名 60 次/小时
 }
@@ -471,7 +523,7 @@ function Invoke-SignReceipts($i) {
 # 注意换行：仓库里 `*.ps1 text eol=crlf`，归档给的是 CRLF、库里存 LF，所以必须让 .gitattributes
 # 生效（见下面两遍灌法），只加 --no-filters 会漏掉这批文件。
 function Ensure-SourceTree($i, $target) {
-  $head = (& git -C $i.Dir rev-parse HEAD 2>$null | Out-String).Trim()
+  $head = (Invoke-Native { & git -C $i.Dir rev-parse HEAD }).Text
   if ($head -eq $target.Sha) { Ok '  源码树已在目标 commit（不用补 git 对象）'; return $true }
   Say ("  源码树 HEAD {0} != 目标 {1} → 需要补 git 对象" -f $head.Substring(0, [Math]::Min(12, $head.Length)), $target.Sha.Substring(0, 12)) 'Yellow'
 
@@ -558,8 +610,13 @@ function Ensure-SourceTree($i, $target) {
   } finally { Pop-Location }
 
   Say ("  checkout -f {0} ..." -f $target.Sha.Substring(0, 12)) 'DarkGray'
-  & git -C $i.Dir checkout -f $target.Sha 2>&1 | Out-Null
-  $now = (& git -C $i.Dir rev-parse HEAD 2>$null | Out-String).Trim()
+  $co = Invoke-Native { & git -C $i.Dir checkout -f $target.Sha }
+  if ($co.ExitCode -ne 0) {
+    Warn ("  checkout 退出码 {0}" -f $co.ExitCode)
+    if ($co.Err) { ($co.Err -split "`n" | Select-Object -First 3) | ForEach-Object { Say ("    {0}" -f $_) 'DarkGray' } }
+    return $false
+  }
+  $now = (Invoke-Native { & git -C $i.Dir rev-parse HEAD }).Text
   if ($now -ne $target.Sha) {
     Warn ("  checkout 没成功（HEAD 仍是 {0}），多半还有 blob 缺失" -f $now)
     Warn '  → 补的办法：git -C <安装目录> fetch origin <tag>，或把 tar 里的文件再灌一遍'
@@ -610,7 +667,9 @@ function Assert-DesktopClosed($i) {
   Say '    1) 我自己去关（脚本退出，关好再重跑）'
   Say '    2) 现在结束这些进程（未保存的内容会丢）'
   Say '    0) 取消'
-  switch (Read-Host '选择') {
+  $sel = Read-Answer '  选择'
+  if ($null -eq $sel) { Show-InputClosed; Fail '已取消（读不到输入）' }
+  switch ($sel) {
     '2' {
       $procs | Stop-Process -Force -ErrorAction SilentlyContinue
       Start-Sleep -Seconds 3
@@ -651,7 +710,8 @@ if ($px.Url) {
     } elseif ($Yes) {
       Fail '代理不可用，且处于 -Yes 非交互模式；换 -Proxy 或加 -NoProxy'
     } else {
-      $q = Read-Host '代理不通，改用直连继续？(y/N)'
+      $q = Read-Answer '代理不通，改用直连继续？(y/N)'
+      if ($null -eq $q) { Show-InputClosed; return }
       if ($q -match '^[Yy]') { $script:ProxyUrl = $null; Set-ProxyEnv $null; Say '  改为直连' 'Yellow' }
       else { return }
     }
@@ -669,17 +729,21 @@ if (-not $Ref -and -not $Yes) {
   $go = $false
   while (-not $go) {
     Show-Menu
-    switch (Read-Host '选择') {
+    $sel = Read-Answer '选择'
+    if ($null -eq $sel) { Show-InputClosed; return }
+    switch ($sel) {
       '1' { Show-Plan $i }
       '2' { $SkipUpdate = $true; $go = $true }
       '3' { $go = $true }
       '4' {
-        $k = Read-Host '  输入 tag / 分支 / SHA（如 v0.23.3）'
+        $k = Read-Answer '  输入 tag / 分支 / SHA（如 v0.23.3）'
+        if ($null -eq $k) { Show-InputClosed; return }
         if ($k) { $Ref = $k; $go = $true } else { Say '  没输入，回到菜单' 'Yellow' }
       }
       '5' { Invoke-Rollback $i; return }
       '6' {
-        $p = Read-Host '  输入代理（ip:端口 或 http://ip:端口 / socks5://ip:端口，留空=直连）'
+        $p = Read-Answer '  输入代理（ip:端口 或 http://ip:端口 / socks5://ip:端口，留空=直连）'
+        if ($null -eq $p) { Show-InputClosed; return }
         if ($p) {
           $u = if ($p -match '^[a-z0-9]+://') { $p } else { "http://$p" }
           $script:ProxyUrl = $u; Set-ProxyEnv $u
@@ -739,7 +803,8 @@ try {
 if ($DryRun) { Say ''; Say '[DryRun] 检查全部通过，未改动任何文件' 'Cyan'; return }
 
 if (-not $Yes) {
-  $go = Read-Host '确认覆盖？(y/N)'
+  $go = Read-Answer '确认覆盖？(y/N)'
+  if ($null -eq $go) { Show-InputClosed; return }
   if ($go -notmatch '^[Yy]') { Say '已取消' 'Yellow'; return }
 }
 
@@ -769,7 +834,7 @@ if (-not $SkipUpdate) {
   # stable 渠道解析要 git ls-remote；Hermes 内部把 core.sshCommand 钉成 `ssh -o BatchMode=yes`，
   # 会丢掉全局配置里的 -i <key>，origin 是 SSH 时必然 exit 128。GIT_SSH_COMMAND 优先级更高。
   if (-not $env:GIT_SSH_COMMAND) {
-    $sc = (& git config --get core.sshCommand 2>$null)
+    $sc = (Invoke-Native { & git config --get core.sshCommand }).Text
     if (-not $sc) {
       # 很多人只在 ~/.ssh 放了专用私钥、没写 core.sshCommand（实测本机就是这种）
       $key = Join-Path $env:USERPROFILE '.ssh\hermes-updater'
