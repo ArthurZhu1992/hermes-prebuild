@@ -500,7 +500,10 @@ assert_closed() {
     pgrep -f 'linux-unpacked/Hermes' >/dev/null 2>&1 && die '仍有桌面进程没退出，请手动结束'
     ok '已结束桌面进程'; return 0
   fi
-  [ "$YES" = 1 ] && die '请先退出桌面版（或加 --kill-desktop 让脚本代劳）'
+  if [ "$YES" = 1 ]; then
+    warn '  Linux unlink 语义：运行中的进程持旧 inode，覆盖不会杀掉它 → 继续覆盖（完成后必须重启桌面才生效；--kill-desktop 仍可用）'
+    return 0
+  fi
   say '    1) 我自己去关（脚本退出，关好再重跑）'
   say '    2) 现在结束这些进程（未保存的内容会丢）'
   say '    0) 取消'
