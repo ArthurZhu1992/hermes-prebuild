@@ -571,7 +571,7 @@ function Ensure-SourceTree($i, $target) {
     # release 里没有（老版本构建时还没有 build-src job）→ 回退上游官方 archive，同 tag 同内容、前缀一致
     Say ("  release 里没有 {0}，回退上游官方 archive" -f $asset) 'DarkGray'
   }
-  $urls += "https://github.com/$Upstream/archive/refs/tags/$($target.Ref).tar.gz"
+  $urls += "https://codeload.github.com/$Upstream/tar.gz/refs/tags/$($target.Ref)"
 
   $curlProxy = @(); if ($script:ProxyUrl) { $curlProxy = @('-x', $script:ProxyUrl) }
   $got = $false

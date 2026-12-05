@@ -444,7 +444,7 @@ ensure_source_tree() {
   if ! download_asset "$tag" "$asset" "$tmp/$asset"; then
     say "  release 里没有 $asset，回退上游官方 archive"
     if ! curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 \
-         -o "$tmp/$asset" "https://github.com/$UPSTREAM/archive/refs/tags/$tag.tar.gz"; then
+         -o "$tmp/$asset" "https://codeload.github.com/$UPSTREAM/tar.gz/refs/tags/$tag"; then
       warn '  取不到源码快照（release 与上游 archive 都失败）；本次跳过源码补齐'
       rm -rf "$tmp"; return 1
     fi
