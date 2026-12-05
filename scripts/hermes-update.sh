@@ -221,9 +221,14 @@ resolve_target() {
   fi
 }
 
+payload_name() {
+  local short="${T_SHA:0:12}"
+  if is_desktop; then echo "hermes-linux-$ARCH-$short"; else echo "hermes-cli-linux-$short"; fi
+}
+
 find_artifact() {
   short="${T_SHA:0:12}"
-  if is_desktop; then want="hermes-linux-$ARCH-$short"; else want="hermes-cli-linux-$short"; fi
+  want=$(payload_name)
   ART=$(api_get "repos/$BUILDER_REPO/actions/artifacts?per_page=100" \
         ".artifacts[] | select(.name==\"$want\" and .expired==false) | \"\(.id) \(.size_in_bytes)\"" \
         | sort -k1 -n | tail -1)
@@ -240,6 +245,7 @@ release_asset() {   # <release-tag> <asset-name>  →  "id size url"
 }
 
 find_release_asset() {
+  want=$(payload_name)
   local want_zip="$want.zip" line slug slugs=()
   if [ -n "${T_REF:-}" ]; then case "$T_REF" in v*) slugs+=("$T_REF");; esac; fi
   if [ ${#slugs[@]} -eq 0 ]; then
