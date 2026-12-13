@@ -409,7 +409,8 @@ jobs:
 
   # ── 记录状态（同时解决 public 仓库 60 天无活动被禁用定时任务的问题）────────
   state:
-    needs: [resolve, build-win, build-linux]
+    # 依赖 build-src：hermes-src-<ver>.pack 也要等它上传完再清理（下面的清理会跑）
+    needs: [resolve, build-win, build-linux, build-src]
     if: always() && needs.resolve.outputs.changed == 'true' && needs.build-win.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -439,6 +440,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHORT: ${{ needs.resolve.outputs.short }}     # 必须显式传：step 之间不共享 env
+          VERSION: ${{ needs.resolve.outputs.version }} # 源码包名 hermes-src-<ver> 不带 sha12，要单独认
         run: |
           set +e
           kept=0; deleted=0
@@ -446,6 +448,10 @@ jobs:
             [ -z "$id" ] && continue
             case "$name" in
               *"$SHORT"*) kept=$((kept+1)); continue ;;
+              # 源码对象包名字是 hermes-src-<version>，不含 sha12 —— 只留当前版本，旧版本照删。
+              # 少了这一条它会被当旧物删掉，publish 里 glob 到空目录后静默跳过上传
+              # （v0.23.4 起连续多个 release 丢源码包就是这么来的）。
+              "hermes-src-$VERSION") kept=$((kept+1)); continue ;;
             esac
             if gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" >/dev/null 2>&1; then
               deleted=$((deleted+1)); echo "deleted $name"
