@@ -37,7 +37,9 @@ on:
     - cron: '17 3 * * *'
   push:
     branches: [main]
-    # 只在本仓库的构建器自身变化时跑，state/ 的自动提交不会回头触发（防循环）
+    # 只在本仓库的构建器自身变化时跑，state/ 的自动提交不会回头触发（防循环）。
+    # 反过来说：要让某个已有版本重出 release 资产（例如补 .pack 源码对象包），
+    # 必须动这里或 scripts/ 才会触发；只改 state/ 不算，或者用 dispatch 带 force=true。
     paths:
       - '.github/workflows/prebuild.yml'
       - 'scripts/**'
