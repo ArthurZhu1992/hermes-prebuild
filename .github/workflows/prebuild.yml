@@ -488,6 +488,10 @@ jobs:
         with:
           path: srcpkg
           pattern: hermes-src-*
+          # v4 默认把每个 artifact 解到 <path>/<artifact-name>/ 子目录，不合并 ——
+          # 少了这一行，srcpkg/*.pack 永远 glob 不到，publish 会静默跳过源码包上传
+          # （v0.23.4～v1.0.2 连续多个版本就是这样丢的）。
+          merge-multiple: true
 
       - name: 打包成 release 资产（文件名带 sha12）
         run: |
