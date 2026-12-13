@@ -382,28 +382,28 @@ jobs:
           path: src
           fetch-depth: 1
 
-      - name: 打源码快照（前缀与 GitHub archive 一致）
+      - name: 打对象包（commit + tree + 全部 blob）
         run: |
           set -euo pipefail
           V='${{ needs.resolve.outputs.version }}'
-          PREFIX="hermes-agent-${V#v}"
+          SHA='${{ needs.resolve.outputs.sha }}'
           mkdir -p out
-          # --exclude=.git：只留可 checkout 出来的内容；
-          # --transform 加上 hermes-agent-<ver>/ 前缀，与 GitHub archive 的目录名一致，
-          # 脚本解包后路径不用再猜。
-          tar -czf "out/hermes-src-${V}.tar.gz" \
-              --exclude='./.git' --exclude='.git' \
-              --transform "s|^\\./|${PREFIX}/|" \
-              -C src .
+          # 为什么是 pack 而不是 tar.gz：tar 只有文件内容，目标机 hash-object 只能造出 blob；
+          # checkout 还要 commit 与 tree（tree 要目录结构+mode+子对象 OID，commit 要 tree+parent+
+          # 作者时间戳），tar 反推不出来。实测：老 tar.gz 方案灌完 107 MB 仍 checkout 失败。
+          # pack 一次给齐，目标机 `git index-pack --stdin` 入库后离线 checkout。
+          printf '%s\n' "$SHA" | git -C src pack-objects --stdout --revs > "out/hermes-src-${V}.pack"
           ls -la out/
-          tar -tzf "out/hermes-src-${V}.tar.gz" | wc -l
+          # 自检：源仓库里必须真有这个 commit，包必须是合法 PACK 头
+          test "$(git -C src cat-file -t "$SHA")" = commit
+          python3 -c "import struct,pathlib;p=next(pathlib.Path('out').glob('*.pack'));h=p.open('rb').read(12);assert h[:4]==b'PACK';v,n=struct.unpack('>II',h[4:12]);print('pack v%d, %d objects, %.1f MB'%(v,n,p.stat().st_size/1048576))"
 
       - uses: actions/upload-artifact@v4
         with:
           name: hermes-src-${{ needs.resolve.outputs.version }}
           path: out
           retention-days: 7
-          compression-level: 0        # 已经是 tar.gz，别再压一遍
+          compression-level: 0        # 已经是 pack，别再压一遍
 
   # ── 记录状态（同时解决 public 仓库 60 天无活动被禁用定时任务的问题）────────
   state:
@@ -528,7 +528,7 @@ jobs:
             done
             printf '\n构建时间 %s\n\n' "$(date -u '+%Y-%m-%d %H:%M UTC')"
             printf '**用法**：`./hermes-update.sh --ref %s`（Windows: `-Ref %s`）。release 通道匿名可下，不需要 token。\n\n' "$REF" "$REF"
-            printf '**源码快照**：`hermes-src-%s.tar.gz` 是上游源码快照。目标机是 partial clone（`[blob:none]`）时，脚本会用它把缺失的 git 对象灌进本地对象库（`git hash-object -w --no-filters`），再 `git checkout -f <sha>`，全程不需要 git 网络。\n\n' "$VERSION"
+            printf '**源码对象包**：`hermes-src-%s.pack` 是上游 git 对象包（commit+tree+全部 blob）。目标机是 partial clone（`[blob:none]`）或 bootstrap 安装（连目标 commit 都没有）时，脚本会 `git index-pack --stdin` 灌进本地对象库，再 `git checkout -f <sha>`，全程不需要 git 网络。\n\n' "$VERSION"
             printf '**上游 release**：<https://github.com/NousResearch/hermes-agent/releases/tag/%s>（commit `%s`）\n' \
               "$VERSION" "$SHA"
           } > notes.md
@@ -566,9 +566,12 @@ jobs:
             scripts/hermes-bootstrap.ps1 scripts/hermes-bootstrap.sh \
             scripts/hermes-update.ps1 scripts/hermes-update.sh scripts/sign-receipts.mjs \
             -R "$R" --clobber
-          # 源码快照：目标机是 partial clone 时靠它离线补 git 对象（详见 build-src job 注释）
-          if ls srcpkg/*.tar.gz >/dev/null 2>&1; then
-            gh release upload "$REL_TAG" srcpkg/*.tar.gz -R "$R" --clobber
+          # 源码对象包：目标机缺 commit/tree/blob 时靠它离线补齐（详见 build-src job 注释）。
+          # .pack 优先，老 tar.gz 若同批存在也一并发（回退用）。
+          shopt -s nullglob
+          pkgs=(srcpkg/*.pack srcpkg/*.tar.gz)
+          if [ ${#pkgs[@]} -gt 0 ]; then
+            gh release upload "$REL_TAG" "${pkgs[@]}" -R "$R" --clobber
           else
             echo "!! 没有源码包（build-src 未成功），跳过 —— 目标机只能走 git 网络补对象"
           fi

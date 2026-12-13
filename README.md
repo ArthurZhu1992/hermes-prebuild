@@ -109,7 +109,7 @@ https://raw.githubusercontent.com/ArthurZhu1992/hermes-prebuild/main/scripts/sig
 | `hermes-win-x64-<sha12>.zip` / `hermes-linux-x64-<sha12>.zip` | 203 / 164 MB | 桌面版编译产物 |
 | `hermes-cli-linux-<sha12>.zip` / `hermes-cli-win-x64-<sha12>.zip` | 2.4 MB ×2 | 纯 CLI 版产物 |
 | `manifest.json` | 0.5 KB | `{version, ref, sha, node, assets[]}`，脚本据此校验 |
-| **`hermes-src-<version>.tar.gz`** | **90 MB** | 上游源码快照：partial clone 换版本时离线补 git 对象（脚本没有它也能回退上游 archive） |
+| **`hermes-src-<version>.pack`** | **~120 MB** | 上游 git 对象包（commit+tree+全部 blob）：partial clone / bootstrap 安装换版本时离线补齐，目标机 `git index-pack --stdin` 入库后 checkout（老 tar.gz 只能补 blob，补不出 commit/tree） |
 | `hermes-bootstrap.ps1` / `.sh` | 3 KB ×2 | 一行命令入口 |
 | `hermes-update.ps1` / `.sh` / `sign-receipts.mjs` | 27/24/4 KB | 同步脚本（后者是重签 receipt 的依赖） |
 
@@ -196,8 +196,9 @@ Node 版本固定 `26.12.1`（取自 `pm/lock.json`），这是 receipt 校验�
 3. **找产物**：按 `<形态>-<os>-<arch>-<sha12>` 在 release 里精确匹配（`--check` 到这一步就停，不下载）
 4. **下载 + 五道校验**：`manifest.sha` / `platform` / `arch` / `node`、`win-unpacked|linux-unpacked/resources/install-stamp.json`
    的 `commit`。任一不过 → **什么都不改**
-5. **（HEAD 落后时）补源码**：从 release 取 `hermes-src-<tag>.tar.gz`，两遍 `git hash-object -w`
-   （带 filter + `--no-filters`）灌进对象库，再 `git checkout -f <sha>` —— 全程不需要 git 网络
+5. **（HEAD 落后时）补对象**：从 release 取 `hermes-src-<tag>.pack`（commit+tree+全部 blob），
+   `git index-pack --stdin --keep` 入库，再 `git checkout -f <sha>` —— 全程不需要 git 网络。
+   与产物下载**并行**（后台取包，用户在确认提示上停顿时它已经在跑）；tar.gz 只剩老 release 回退
 6. **备份 → 覆盖 → 重签 receipt → `hermes update`**
    - 备份在 `<安装目录>/.hermes-prebuild-backup-<时间戳>/`，覆盖失败自动回滚
    - 重签：`node sign-receipts.mjs <安装目录>` 让 `productCurrent` 变 true，`hermes update` 的 build 段才会真的跳过

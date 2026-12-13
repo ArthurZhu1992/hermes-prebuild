@@ -362,7 +362,7 @@ show_plan() {
   if [ "$(jget commit)" = "$T_SHA" ]; then
     ok '  已是目标版本：覆盖产物 + 重签约 2 分钟，build 段 0 秒'
   else
-    warn '  落后于目标：脚本会先取源码快照灌 git 对象再 checkout（多 3–6 分钟）'
+    warn '  落后于目标：脚本会并行取对象包，index-pack 入库后 checkout（多 1–2 分钟）'
   fi
   head_ ''
 }
@@ -426,11 +426,39 @@ download_asset() {   # <release-tag> <asset-name> <out-file>
        --connect-timeout 20 -o "$3" "$url"
 }
 
-# partial clone 换版本要现拉缺失 blob（GitHub 一断就卡死）。release 带 hermes-src-<tag>.tar.gz，
-# 灌进本地对象库后可离线 checkout。注意换行：仓库 `*.ps1 text eol=crlf`，归档给 CRLF、库存 LF，
-# 只加 --no-filters 会漏掉这批，所以下面两遍都要跑。
-ensure_source_tree() {
-  local head tag asset tmp src
+# 换版本要 checkout 到目标 commit，而 partial clone（[blob:none]）缺 blob、bootstrap 安装常常
+# 连 commit/tree 都没有 —— 于是必须补「对象」，不是补「文件」。
+#
+# 历史教训：早期 release 发的是 hermes-src-<tag>.tar.gz（只有文件内容）。tar 只能造出 blob，
+# tree 要靠目录结构+mode+子对象 OID、commit 要靠 tree+parent+作者时间戳，都反推不出来，
+# 实测灌完仍 checkout 失败（107 MB 白下 + 十几分钟灌对象）。现在改发 .pack：
+# 构建端 `git pack-objects --stdout --revs` 把 commit+tree+全部 blob 打成一份，目标机
+# `git index-pack --stdin` 直接入库 —— 语义正确、幂等、不用连通性检查，之后 checkout 秒过。
+#
+# 拆成两段是为了并行：取包（~124 MB）能和产物下载（165-205 MB）同时跑；
+# 入库 + checkout 必须留在覆盖之前照原顺序做。后台子进程回传不了变量，
+# 所以落点 $SRC_TMP 由父进程先算好，这里只管往里填文件。
+prefetch_source_snapshot() {          # 后台：只下载，不碰安装目录
+  local tag x=()
+  [ -n "$PX" ] && x=(-x "$PX")
+  case "${T_REF:-}" in v*) ;; *) return 2 ;; esac
+  [ -d "${SRC_TMP:-}" ] || return 2
+  tag="$T_REF"
+  # 新格式优先；tar.gz 只是老 release 的回退
+  if download_asset "$tag" "hermes-src-$tag.pack" "$SRC_TMP/hermes-src-$tag.pack" >/dev/null 2>&1 \
+     && [ -s "$SRC_TMP/hermes-src-$tag.pack" ]; then return 0; fi
+  if download_asset "$tag" "hermes-src-$tag.tar.gz" "$SRC_TMP/hermes-src-$tag.tar.gz" >/dev/null 2>&1 \
+     && [ -s "$SRC_TMP/hermes-src-$tag.tar.gz" ]; then return 0; fi
+  curl -fsSL ${x[@]+"${x[@]}"} --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 \
+       -o "$SRC_TMP/hermes-src-$tag.tar.gz" \
+       "https://codeload.github.com/$UPSTREAM/tar.gz/refs/tags/$tag" >/dev/null 2>&1 && return 0
+  rm -f "$SRC_TMP/hermes-src-$tag.pack" "$SRC_TMP/hermes-src-$tag.tar.gz"
+  return 1
+}
+
+consume_source_snapshot() {           # 前台：入库/灌对象 → checkout
+  local head tag pack pkg tmp src x=()
+  [ -n "$PX" ] && x=(-x "$PX")
   head=$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)
   if [ "$head" = "$T_SHA" ]; then ok '  源码树已在目标 commit（不用补 git 对象）'; return 0; fi
   warn "  源码树 HEAD ${head:0:12} != 目标 ${T_SHA:0:12} → 需要补 git 对象"
@@ -438,19 +466,44 @@ ensure_source_tree() {
     v*) ;;
     *) warn '  目标不是正式版 tag，定位不到源码快照；这条路径请自己 git fetch/checkout'; return 1 ;;
   esac
-  tag="$T_REF"; asset="hermes-src-$tag.tar.gz"
-  tmp=$(mktemp -d)
-  head_ '  取源码快照 '"$asset"' ...'
-  if ! download_asset "$tag" "$asset" "$tmp/$asset"; then
-    say "  release 里没有 $asset，回退上游官方 archive"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 \
-         -o "$tmp/$asset" "https://codeload.github.com/$UPSTREAM/tar.gz/refs/tags/$tag"; then
-      warn '  取不到源码快照（release 与上游 archive 都失败）；本次跳过源码补齐'
-      rm -rf "$tmp"; return 1
+  tag="$T_REF"
+  [ -d "${SRC_TMP:-}" ] || SRC_TMP="${TMPDIR:-/tmp}/hermes-prebuild-src-$STAMP_TS"
+  mkdir -p "$SRC_TMP"
+  pack="$SRC_TMP/hermes-src-$tag.pack"
+  pkg="$SRC_TMP/hermes-src-$tag.tar.gz"
+
+  # ── 首选：对象 pack（commit + tree + blob 全都在里面）──────────────────────
+  if [ ! -s "$pack" ]; then
+    head_ "  取对象包 hermes-src-$tag.pack ..."
+    download_asset "$tag" "hermes-src-$tag.pack" "$pack" >/dev/null 2>&1 || true
+  fi
+  if [ -s "$pack" ]; then
+    ok "  对象包 $(( $(stat -c%s "$pack") / 1048576 )) MB"
+    git -C "$INSTALL_DIR" index-pack --stdin --keep < "$pack" >/dev/null 2>&1 \
+      || warn '  index-pack 报了错（继续，以 checkout 结果为准）'
+    if git -C "$INSTALL_DIR" checkout -f "$T_SHA" >/dev/null 2>&1 \
+       && [ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" = "$T_SHA" ]; then
+      rm -rf "$SRC_TMP"; ok '  源码树已对齐目标 commit（全程离线）'; return 0
+    fi
+    warn '  对象 pack 入库后 checkout 仍失败（pack 与目标 SHA 不匹配？）'
+    return 1
+  fi
+
+  # ── 回退：老 release / 上游 archive 的 tar.gz（只能补 blob，通常补不齐 commit/tree）──
+  if [ ! -s "$pkg" ]; then
+    head_ "  取源码快照 hermes-src-$tag.tar.gz ..."
+    if ! download_asset "$tag" "hermes-src-$tag.tar.gz" "$pkg" >/dev/null 2>&1; then
+      say "  release 里没有 hermes-src-$tag.tar.gz，回退上游官方 archive"
+      if ! curl -fsSL ${x[@]+"${x[@]}"} --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 \
+           -o "$pkg" "https://codeload.github.com/$UPSTREAM/tar.gz/refs/tags/$tag"; then
+        warn '  取不到源码快照（release 与上游 archive 都失败）；本次跳过源码补齐'
+        return 1
+      fi
     fi
   fi
-  ok "  已下载 $(( $(stat -c%s "$tmp/$asset") / 1048576 )) MB"
-  tar -xzf "$tmp/$asset" -C "$tmp" || { warn '  tar 解包失败'; rm -rf "$tmp"; return 1; }
+  ok "  源码快照 $(( $(stat -c%s "$pkg") / 1048576 )) MB（旧格式：只能补 blob）"
+  tmp="$SRC_TMP/unpack"; rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+  tar -xzf "$pkg" -C "$tmp" || { warn '  tar 解包失败'; return 1; }
   src=$(find "$tmp" -maxdepth 1 -type d -name 'hermes-agent-*' | head -1)
   [ -n "${src:-}" ] || src=$(find "$tmp" -maxdepth 1 -mindepth 1 -type d | head -1)
   [ -n "${src:-}" ] || { warn '  解包后找不到源码目录'; rm -rf "$tmp"; return 1; }
@@ -466,11 +519,11 @@ ensure_source_tree() {
 
   if git -C "$INSTALL_DIR" checkout -f "$T_SHA" >/dev/null 2>&1; then
     if [ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" = "$T_SHA" ]; then
-      rm -rf "$tmp"; ok '  源码树已对齐目标 commit（全程离线）'; return 0
+      rm -rf "$SRC_TMP"; ok '  源码树已对齐目标 commit（全程离线）'; return 0
     fi
   fi
-  warn '  checkout 没成功（多半还有 blob 缺失）；补法：git -C <安装目录> fetch origin '"$tag"
-  rm -rf "$tmp"; return 1
+  warn '  checkout 没成功：tar 只有文件内容，补不出 commit/tree。等这个版本重发 .pack 版快照，或手动 git fetch'
+  rm -rf "$SRC_TMP"; return 1
 }
 
 rollback() {
@@ -603,27 +656,48 @@ if [ "$CHECK_ONLY" = 1 ]; then
     c '0;36' "  本机 HEAD ${local_sha:0:12}   目标 ${T_SHA:0:12}   → 已对齐，覆盖产物即可"
     ok '  结论：可以升级，覆盖 + 重签约 2 分钟，build 段 0 秒'
   else
-    c '0;36' "  本机 HEAD ${local_sha:0:12}   目标 ${T_SHA:0:12}   → 落后，需先补源码快照再 checkout"
-    ok '  结论：可以升级，多一步源码灌对象（约 3-6 分钟）'
+    c '0;36' "  本机 HEAD ${local_sha:0:12}   目标 ${T_SHA:0:12}   → 落后，需先补对象包再 checkout"
+    ok '  结论：可以升级，多一步补对象包（与产物并行，约 1–2 分钟）'
   fi
   head_ ''
   warn '  真正升级：重跑并选 3（覆盖 + hermes update）；只下载校验不落地：加 --dry-run'
   exit 0
 fi
 
+# 产物（165-205 MB）与源码快照（90-107 MB，只在 HEAD 落后时需要）并行下来：
+# 原先第二份要等第一份下完 + 解包 + 校验完才起，白等一整轮（实测 3-6 分钟）。
+# 这里在 download 之前就把取源码的进程挂到后台，用户在「确认覆盖？(y/N)」上停顿时它已经在跑。
+SRC_TMP="${TMPDIR:-/tmp}/hermes-prebuild-src-$STAMP_TS"
+SRC_JOB=""
+HEAD_NOW=$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)
+if [ "$SKIP_SOURCE" = 0 ] && [ "$DRY_RUN" = 0 ] && [ "$HEAD_NOW" != "$T_SHA" ]; then
+  mkdir -p "$SRC_TMP" && {
+    c '0;90' "  并行预取源码快照（HEAD ${HEAD_NOW:0:12} != ${T_SHA:0:12}）"
+    ( prefetch_source_snapshot ) & SRC_JOB=$!
+  }
+fi
+abort_src_job() { [ -n "${SRC_JOB:-}" ] && { kill "$SRC_JOB" 2>/dev/null; wait "$SRC_JOB" 2>/dev/null; SRC_JOB=""; }; rm -rf "${SRC_TMP:-}"; }
+trap 'abort_src_job' EXIT
+
 download
-verify || { warn '产物校验不过 → 不覆盖，保持现状（下次 hermes update 会本地全量编译）'; exit 1; }
+verify || { abort_src_job; warn '产物校验不过 → 不覆盖，保持现状（下次 hermes update 会本地全量编译）'; exit 1; }
 # 版本号从产物自带的 manifest.json 读：一条 release 一份，不依赖任何滚动覆盖的文件
 ver=$(python3 -c "import json;print(json.load(open('$ROOT/manifest.json')).get('version',''))" 2>/dev/null || true)
 [ -n "${ver:-}" ] && ok "对应版本：$ver" 
-[ "$DRY_RUN" = 1 ] && { head_ ''; c '0;36' '[DryRun] 检查全部通过，未改动任何文件'; exit 0; }
+[ "$DRY_RUN" = 1 ] && { abort_src_job; head_ ''; c '0;36' '[DryRun] 检查全部通过，未改动任何文件'; exit 0; }
 
-if [ "$YES" = 0 ]; then read -r -p '确认覆盖？(y/N) ' go; [[ "$go" =~ ^[Yy] ]] || { warn '已取消'; exit 0; }; fi
+if [ "$YES" = 0 ]; then read -r -p '确认覆盖？(y/N) ' go; [[ "$go" =~ ^[Yy] ]] || { abort_src_job; warn '已取消'; exit 0; }; fi
 
 if [ "$SKIP_SOURCE" = 1 ]; then
+  abort_src_job
   warn '  按 --skip-source 跳过源码快照，交给 hermes update 自己 git fetch（需要能连 GitHub）'
 else
-  ensure_source_tree || warn '  源码树没对齐：产物照常覆盖，随后由 hermes update 自己 fetch（需要能连 GitHub）'
+  # 等后台取包；取不到就由 consume_source_snapshot 自己再试一次（release → codeload）
+  if [ -n "${SRC_JOB:-}" ]; then
+    wait "$SRC_JOB" 2>/dev/null || warn '  源码快照预取失败，改为顺序重试一次'
+    SRC_JOB=""
+  fi
+  consume_source_snapshot || warn '  源码树没对齐：产物照常覆盖，随后由 hermes update 自己 fetch（需要能连 GitHub）'
 fi
 
 backup

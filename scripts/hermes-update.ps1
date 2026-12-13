@@ -541,11 +541,33 @@ function Invoke-SignReceipts($i) {
   }
 }
 
-# 目标机多半是 partial clone（--filter=blob:none）：本地只有 commit/tree，换版本时 checkout 要现拉
-# 缺失 blob，GitHub 一断就卡死。release 里带 hermes-src-<tag>.tar.gz（上游源码快照），把内容灌进本地
-# 对象库即可离线 checkout —— blob hash 由内容决定，与 GitHub 那份必然一致。
-# 注意换行：仓库里 `*.ps1 text eol=crlf`，归档给的是 CRLF、库里存 LF，所以必须让 .gitattributes
-# 生效（见下面两遍灌法），只加 --no-filters 会漏掉这批文件。
+# 换版本要 checkout 到目标 commit。partial clone（--filter=blob:none）缺 blob，bootstrap 安装
+# 常常连 commit/tree 都没有 —— 所以要补的是「对象」，不是「文件」。
+# release 里带 hermes-src-<tag>.pack：commit + tree + 全部 blob 一份打齐，目标机
+# `git index-pack --stdin` 入库（不走连通性检查）后离线 checkout。
+# 注意换行：仓库里 `*.ps1 text eol=crlf`，tar 归档给的是 CRLF、库里存 LF，所以 tar 回退路径
+# 必须让 .gitattributes 生效（见下面两遍灌法），只加 --no-filters 会漏掉这批文件。
+#
+# 首选是 .pack（commit + tree + 全部 blob，见 Ensure-SourceTree 里 index-pack 分支）；
+# tar.gz 只留给老 release 回退 —— tar 只有文件内容，补不出 commit/tree，实测灌完仍 checkout 失败。
+function Get-BuilderAsset($refName, $assetName, $outFile) {
+  $urls = @()
+  try {
+    $rel = Api-Get "repos/$BuilderRepo/releases/tags/$refName"
+    $a = @($rel.assets | Where-Object { $_.name -eq $assetName })[0]
+    if ($a) { $urls += $a.browser_download_url }
+  } catch { }
+  if ($urls.Count -eq 0) { return $false }
+  $curlProxy = @(); if ($script:ProxyUrl) { $curlProxy = @('-x', $script:ProxyUrl) }
+  foreach ($u in $urls) {
+    Say ("  取 {0}" -f $assetName) 'DarkGray'
+    & curl.exe -fsSL @curlProxy --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 -o $outFile $u
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $outFile) -and (Get-Item $outFile).Length -gt 1MB) { return $true }
+    Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+  }
+  return $false
+}
+
 function Ensure-SourceTree($i, $target) {
   $head = (Invoke-Native { & git -C $i.Dir rev-parse HEAD }).Text
   if ($head -eq $target.Sha) { Ok '  源码树已在目标 commit（不用补 git 对象）'; return $true }
@@ -555,38 +577,69 @@ function Ensure-SourceTree($i, $target) {
     Warn '  目标不是正式版 tag，定位不到源码快照；这条路径请自己 git fetch/checkout'
     return $false
   }
-  $asset = "hermes-src-$($target.Ref).tar.gz"
   $tmp = Join-Path $env:TEMP "hermes-src-$($target.Sha.Substring(0,12))"
-  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  if ($script:PrefetchJob) {
+    # 预取是后台 curl（与产物下载并行）；这里只等它落地，别把刚下的文件删掉
+    Say '  等预取的源码对象包...' 'DarkGray'
+    $script:PrefetchJob.WaitForExit()
+    $script:PrefetchJob = $null
+  } else {
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  }
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   $tar = Join-Path $tmp 'src.tar.gz'
 
-  $urls = @()
-  try {
-    $rel = Api-Get "repos/$BuilderRepo/releases/tags/$($target.Ref)"
-    $a = @($rel.assets | Where-Object { $_.name -eq $asset })[0]
-    if ($a) { $urls += $a.browser_download_url }
-  } catch { }
-  if ($urls.Count -eq 0) {
+  # ── 首选：对象 pack（commit + tree + 全部 blob）────────────────────────────
+  # tar 只有文件内容，hash-object 只能造 blob；tree 要目录结构+mode+子对象 OID、
+  # commit 要 tree+parent+作者时间戳，都反推不出来 → 老方案灌完仍 checkout 失败。
+  $pack = Join-Path $tmp 'src.pack'
+  $havePack = (Test-Path $pack) -and ((Get-Item $pack).Length -gt 1MB)
+  if (-not $havePack) {
+    $havePack = Get-BuilderAsset $target.Ref "hermes-src-$($target.Ref).pack" $pack
+  }
+  if ($havePack) {
+    Ok ("  对象包 {0:N0} MB" -f ((Get-Item $pack).Length / 1MB))
+    # stdin 必须走文件重定向（Start-Process -RedirectStandardInput），不能过 PowerShell 管道：
+    # 5.1 的管道会给二进制加 BOM，pack 直接损坏。
+    $ip = Start-Process -FilePath 'git' `
+            -ArgumentList @('-C', $i.Dir, 'index-pack', '--stdin', '--keep') `
+            -RedirectStandardInput $pack `
+            -RedirectStandardOutput (Join-Path $tmp 'index.out') `
+            -RedirectStandardError  (Join-Path $tmp 'index.err') `
+            -NoNewWindow -Wait -PassThru
+    if ($ip.ExitCode -ne 0) {
+      Warn ("  index-pack 退出码 {0}（继续，以 checkout 结果为准）" -f $ip.ExitCode)
+      $ie = Get-Content (Join-Path $tmp 'index.err') -TotalCount 2 -ErrorAction SilentlyContinue
+      if ($ie) { ($ie | Select-Object -First 2) | ForEach-Object { Say (("    {0}" -f $_)) 'DarkGray' } }
+    }
+    Invoke-Native { & git -C $i.Dir checkout -f $target.Sha } | Out-Null
+    $nowPack = (Invoke-Native { & git -C $i.Dir rev-parse HEAD }).Text
+    if ($nowPack -eq $target.Sha) {
+      Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+      Ok '  源码树已对齐目标 commit（全程离线）'
+      return $true
+    }
+    Warn '  对象 pack 入库后 checkout 仍失败（pack 与目标 SHA 不匹配？）'
+    return $false
+  }
+
+  # ── 回退：tar.gz（老 release / 上游 archive，只能补 blob）──────────────────
+  $asset = "hermes-src-$($target.Ref).tar.gz"
+
+  $got = Get-BuilderAsset $target.Ref $asset $tar
+  if (-not $got) {
     # release 里没有（老版本构建时还没有 build-src job）→ 回退上游官方 archive，同 tag 同内容、前缀一致
     Say ("  release 里没有 {0}，回退上游官方 archive" -f $asset) 'DarkGray'
-  }
-  $urls += "https://codeload.github.com/$Upstream/tar.gz/refs/tags/$($target.Ref)"
-
-  $curlProxy = @(); if ($script:ProxyUrl) { $curlProxy = @('-x', $script:ProxyUrl) }
-  $got = $false
-  foreach ($u in $urls) {
-    Say ("  取源码：{0}" -f $u) 'DarkGray'
-    & curl.exe -fsSL @curlProxy --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 -o $tar $u
-    if ($LASTEXITCODE -eq 0 -and (Test-Path $tar) -and (Get-Item $tar).Length -gt 1MB) { $got = $true; break }
-    Remove-Item $tar -Force -ErrorAction SilentlyContinue
+    $curlProxy = @(); if ($script:ProxyUrl) { $curlProxy = @('-x', $script:ProxyUrl) }
+    & curl.exe -fsSL @curlProxy --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 -o $tar "https://codeload.github.com/$Upstream/tar.gz/refs/tags/$($target.Ref)"
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $tar) -and (Get-Item $tar).Length -gt 1MB) { $got = $true }
   }
   if (-not $got) {
     Warn '  取不到源码快照（release 与上游 archive 都失败）'
     Warn '  → 需要网络；或手工把 tar.gz 放到本目录后重跑'
     return $false
   }
-  Ok ("  已下载 {0:N0} MB" -f ((Get-Item $tar).Length / 1MB))
+  Ok (("  已下载 {0:N0} MB（旧格式：只能补 blob）" -f ((Get-Item $tar).Length / 1MB)))
 
   Say '  解包 ...' 'DarkGray'
   $ErrorActionPreference = 'Continue'   # 原生程序写 stderr 不该终止脚本（配合 Stop 会抛 NativeCommandError）
@@ -880,6 +933,32 @@ if ($CheckOnly) {
   Say '  真正升级：重跑并选 3（覆盖 + hermes update）' 'Yellow'
   Say '  只下载并完整校验、不落地：重跑并加 -DryRun' 'Yellow'
   return
+}
+
+# 源码对象包（~120 MB）与产物并行下：原先要等产物下完、校验完才起第二轮（白等一整轮）。
+$script:PrefetchJob  = $null
+$script:PrefetchPack = $null
+if (-not $SkipSource -and $target.Ref -match '^v') {
+  $headNow = (Invoke-Native { & git -C $i.Dir rev-parse HEAD }).Text
+  if ($headNow -ne $target.Sha) {
+    $packDir = Join-Path $env:TEMP "hermes-src-$($target.Sha.Substring(0,12))"
+    New-Item -ItemType Directory -Force -Path $packDir | Out-Null
+    $script:PrefetchPack = Join-Path $packDir 'src.pack'
+    $packUrl = $null
+    try {
+      $rel = Api-Get "repos/$BuilderRepo/releases/tags/$($target.Ref)"
+      $a = @($rel.assets | Where-Object { $_.name -eq "hermes-src-$($target.Ref).pack" })[0]
+      if ($a) { $packUrl = $a.browser_download_url }
+    } catch { }
+    if ($packUrl) {
+      Say '  并行预取源码对象包...' 'DarkGray'
+      $curlProxy = @(); if ($script:ProxyUrl) { $curlProxy = @('-x', $script:ProxyUrl) }
+      $script:PrefetchJob = Start-Process -FilePath 'curl.exe' `
+        -ArgumentList (@('-fsSL') + $curlProxy + @('--retry','3','--retry-delay','2','--retry-all-errors',
+                     '--connect-timeout','20','-o',$script:PrefetchPack,$packUrl)) `
+        -NoNewWindow -PassThru
+    }
+  }
 }
 
 $root = Get-Artifact $art
