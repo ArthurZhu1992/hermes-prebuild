@@ -74,7 +74,12 @@ detect_proxy() {
   # 1) 环境变量
   local v
   for v in "${HTTPS_PROXY:-}" "${https_proxy:-}" "${ALL_PROXY:-}" "${all_proxy:-}" "${HTTP_PROXY:-}" "${http_proxy:-}"; do
-    if [ -n "$v" ]; then PX="$v"; PX_SRC="环境变量"; return; fi
+    if [ -n "$v" ]; then
+      # 环境变量的值和 --proxy 一样可能是裸 host:port，补齐协议头（curl -x 缺协议会按 http 猜，
+      # 但显示与后续拼接会错乱）
+      case "$v" in *://*) PX="$v";; *) PX="http://$v";; esac
+      PX_SRC="环境变量"; return
+    fi
   done
   # 2) GNOME 系统代理（Linux 桌面）
   if command -v gsettings >/dev/null 2>&1; then
