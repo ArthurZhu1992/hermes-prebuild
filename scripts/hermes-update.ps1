@@ -270,6 +270,47 @@ function Resolve-TargetSha($i, [string]$want) {
   @{ Ref = 'main'; Sha = $sha.Trim() }
 }
 
+# 产物是按「目标 ref 的 pm/lock.json node pin」编的，不是按目标机当前装的 pin：
+# 跨版本升级时本机 pin 必然是旧的（v1.0.6→v1.0.8 实测 26.12.1→26.15.1），
+# 拿本机 pin 去比 manifest.node 会把正确产物判成不匹配（假阴性，什么都不做）。
+function Get-TargetNodePin($i, $target) {
+  if ($script:TargetNodePinCache -and $script:TargetNodePinCache.Sha -eq $target.Sha) {
+    return $script:TargetNodePinCache.Pin
+  }
+  $pin = 'unknown'
+  # 1) 本地 git 对象库（Ensure-SourceTree 之后目标 commit 已在库里）
+  try {
+    $d = $i.Dir; $spec = "$($target.Sha):pm/lock.json"
+    $sb = { & git -C $d show $spec }.GetNewClosure()
+    $r = Invoke-Native $sb
+    if ($r.ExitCode -eq 0 -and $r.Text) {
+      $pin = ($r.Text | ConvertFrom-Json).packages.node.version
+      if (-not $pin) { $pin = 'unknown' }
+    }
+  } catch { $pin = 'unknown' }
+  # 2) 远端 raw（直链 + jsdelivr 镜像）
+  if ($pin -eq 'unknown') {
+    $tmp = Join-Path $env:TEMP ("hermes-lock-$($target.Sha.Substring(0, 12)).json")
+    $curlProxy = @(); if ($script:ProxyUrl) { $curlProxy = @('-x', $script:ProxyUrl) }
+    foreach ($u in @(
+        "https://raw.githubusercontent.com/$Upstream/$($target.Sha)/pm/lock.json",
+        "https://cdn.jsdelivr.net/gh/$Upstream@$($target.Sha)/pm/lock.json")) {
+      Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+      & curl.exe -fsSL @curlProxy --connect-timeout 20 --retry 2 --retry-delay 2 -o $tmp $u
+      if ($LASTEXITCODE -eq 0 -and (Test-Path $tmp)) {
+        try { $pin = (Get-Content $tmp -Raw | ConvertFrom-Json).packages.node.version } catch { $pin = 'unknown' }
+      }
+      Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+      if ($pin -and $pin -ne 'unknown') { break }
+      $pin = 'unknown'
+    }
+  }
+  if ($pin -and $pin -ne 'unknown') {
+    $script:TargetNodePinCache = @{ Sha = $target.Sha; Pin = $pin }
+  } else { $pin = 'unknown' }
+  return $pin
+}
+
 # ─── 3. 找产物 ──────────────────────────────────────────────────────────────
 function Find-Artifact($i, $short) {
   $kind = if ($i.Desktop) { "hermes-win-$Arch-$short" } else { "hermes-cli-win-$Arch-$short" }
@@ -367,7 +408,19 @@ function Verify-Payload($root, $target, $i) {
     if ($m.sha -ne $target.Sha) { $bad += "manifest.sha=$($m.sha) != 目标 $($target.Sha)" }
     if ($m.platform -ne 'win32')  { $bad += "manifest.platform=$($m.platform) 不是 win32" }
     if ($m.arch -ne $Arch)        { $bad += "manifest.arch=$($m.arch) 不是 $Arch" }
-    if ($i.NodePin -ne 'unknown' -and $m.node -ne $i.NodePin) { $bad += "manifest.node=$($m.node) != 本机 $($i.NodePin)" }
+    if ($m.node) {
+      # 基准是目标 ref 的 node pin（产物就是按它编的）；本机当前 pin 跨版本时必然旧
+      $wantNode = Get-TargetNodePin $i $target
+      if ($wantNode -ne 'unknown') {
+        if ($m.node -ne $wantNode) {
+          $bad += "manifest.node=$($m.node) != 目标 $($target.Ref) 的 node pin $wantNode（产物不是给这个版本编的）"
+        } elseif ($i.NodePin -ne 'unknown' -and $m.node -ne $i.NodePin) {
+          Ok ("  manifest.node={0} == 目标 {1} 的 pin；本机当前 pin {2}（覆盖后会先预装目标 node 再重签 receipt）" -f $m.node, $target.Ref, $i.NodePin)
+        }
+      } elseif ($i.NodePin -ne 'unknown' -and $m.node -ne $i.NodePin) {
+        Warn ("  取不到目标 {0} 的 node pin；manifest.node={1} != 本机 pin {2} —— 不据此拦截（跨版本升级时本机 pin 本就旧）" -f $target.Ref, $m.node, $i.NodePin)
+      }
+    }
   }
   if ($i.Desktop) {
     $st = Join-Path $root 'apps/desktop/release/win-unpacked/resources/install-stamp.json'
@@ -511,16 +564,78 @@ function Show-Menu($i) {
 
 function Get-NodeExe($i) {
   $tools = Join-Path $env:HERMES_HOME 'tools'
+  # pin 要实时读：Ensure-SourceTree 之后 pm/lock.json 已是目标版本的，而 $i.NodePin
+  # 是启动时探测到的旧值 —— 用旧 pin 会把旧 node 当首选，重签就记到旧 node 上。
+  $pin = $i.NodePin
+  try {
+    $lock = Join-Path $i.Dir 'pm/lock.json'
+    if (Test-Path $lock) {
+      $p2 = (Get-Content $lock -Raw | ConvertFrom-Json).packages.node.version
+      if ($p2) { $pin = $p2 }
+    }
+  } catch {}
   $cands = @()
-  if ($i.NodePin -and $i.NodePin -ne 'unknown') {
-    $cands += (Join-Path $tools "node-$($i.NodePin)-win32-x64/node.exe")
+  if ($pin -and $pin -ne 'unknown') {
+    $cands += (Join-Path $tools "node-$pin-win32-x64/node.exe")
   }
+  # 按版本号数值倒序（字符串倒序会把 26.9 排到 26.15 前面）
   $cands += @(Get-ChildItem $tools -Directory -Filter 'node-*-win32-*' -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'node.exe' })
+              Sort-Object @{ Expression = {
+                try { [version](($_.Name -replace '^node-([0-9.]+)-.*$', '$1')) } catch { [version]'0.0.0' }
+              } } -Descending |
+              ForEach-Object { Join-Path $_.FullName 'node.exe' })
   foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }
   $cmd = Get-Command node -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
   return $null
+}
+
+# ── 目标 node 必须在重签 receipt 之前就位 ────────────────────────────────────
+# receipt 绑定 process.versions.node。若先用旧 node 重签、随后 hermes update 把 node
+# 升到目标 pin，hostReceipt 立刻不匹配 → productCurrent=false → build 段白编一遍。
+function Get-PmPython($i) {
+  $tools = Join-Path $env:HERMES_HOME 'tools'
+  $cands = @(Get-ChildItem $tools -Directory -Filter 'python-*-win32-x64' -ErrorAction SilentlyContinue |
+             Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'python.exe' })
+  $cmd = Get-Command python -ErrorAction SilentlyContinue
+  if ($cmd) { $cands += $cmd.Source }
+  foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return $c } }
+  return $null
+}
+
+function Ensure-ToolsNode($i, $target) {
+  $pin = Get-TargetNodePin $i $target
+  if (-not $pin -or $pin -eq 'unknown') { Warn '  取不到目标 node pin → 跳过预装 node'; return $false }
+  $exe = Join-Path (Join-Path $env:HERMES_HOME 'tools') "node-$pin-win32-x64/node.exe"
+  if (Test-Path $exe) { Ok ("  目标 node {0} 已在位" -f $pin); return $true }
+  # 源码树还没到目标 commit 时 pm/lock.json 还是旧 pin，此时装不到目标 node，交给 hermes update
+  $lockPin = 'unknown'
+  try { $lockPin = (Get-Content (Join-Path $i.Dir 'pm/lock.json') -Raw | ConvertFrom-Json).packages.node.version } catch {}
+  if ($lockPin -ne $pin) {
+    Warn ("  源码树 pm/lock.json pin={0} != 目标 {1} → 跳过预装 node（hermes update 会升）" -f $lockPin, $pin)
+    return $false
+  }
+  $py = Get-PmPython $i
+  if (-not $py) { Warn '  找不到 python → 跳过预装 node（重签会用旧 node）'; return $false }
+  Say ("  预装目标 node {0}（pm install --tools-only）..." -f $pin) 'DarkGray'
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $out = $null; $code = 1
+  try {
+    Push-Location $i.Dir
+    $out = & $py -m pm.cli install --tools-only 2>&1
+    $code = $LASTEXITCODE
+  } catch {
+    Warn ("  pm install 异常：{0}" -f $_.Exception.Message)
+  } finally {
+    Pop-Location
+    $ErrorActionPreference = $prev
+  }
+  if (Test-Path $exe) { Ok ("  node {0} 已就位" -f $pin); return $true }
+  Warn ("  目标 node {0} 仍未就位（pm 退出码 {1}）→ 重签会用旧 node，build 段可能重编" -f $pin, $code)
+  $tail = @($out | ForEach-Object { "$_" }) | Select-Object -Last 8
+  if ($tail) { $tail | ForEach-Object { Say ("    {0}" -f $_) 'DarkGray' } }
+  return $false
 }
 
 function Invoke-SignReceipts($i) {
@@ -534,7 +649,9 @@ function Invoke-SignReceipts($i) {
     Warn '  找不到目标机 node → 跳过 receipt 重签，build 段会照常本地编译'
     return
   }
-  Say ("  用 {0} 重签 receipt..." -f (Split-Path $node -Leaf)) 'DarkGray'
+  $nv = ''
+  try { $nv = (& $node -v 2>$null | Out-String).Trim() } catch {}
+  Say ("  用 {0} {1} 重签 receipt..." -f (Split-Path $node -Leaf), $nv) 'DarkGray'
   & $node $signer $i.Dir
   if ($LASTEXITCODE -ne 0) {
     Warn '  receipt 重签有失败项：build 段可能仍会本地编译（产物本身没问题）'
@@ -992,6 +1109,7 @@ if ($SkipSource) {
 $bk = Backup-Current $i
 try {
   Apply-Payload $root $i
+  Ensure-ToolsNode $i $target | Out-Null   # 目标 node 就位后再重签，receipt 才绑对 node 版本
   Invoke-SignReceipts $i
   Ok '覆盖完成'
 } catch {

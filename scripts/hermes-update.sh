@@ -320,7 +320,7 @@ download() {
 }
 
 verify() {
-  local bad=()
+  local bad=() want_node
   [ -f "$ROOT/manifest.json" ] || bad+=('manifest.json 缺失')
   if [ -f "$ROOT/manifest.json" ]; then
     m=$(python3 -c "import json;d=json.load(open('$ROOT/manifest.json'));print(d['sha'],d['platform'],d['arch'],d['node'])")
@@ -328,7 +328,18 @@ verify() {
     [ "$1" = "$T_SHA" ] || bad+=("manifest.sha=$1 != 目标 $T_SHA")
     [ "$2" = linux ]    || bad+=("manifest.platform=$2 不是 linux")
     [ "$3" = "$ARCH" ]  || bad+=("manifest.arch=$3 不是 $ARCH")
-    if [ "$(jget node)" != unknown ] && [ "$4" != "$(jget node)" ]; then bad+=("manifest.node=$4 != 本机 $(jget node)"); fi
+    if [ -n "${4:-}" ] && [ "$4" != unknown ]; then
+      want_node=$(target_node_pin)
+      if [ "$want_node" != unknown ]; then
+        if [ "$4" != "$want_node" ]; then
+          bad+=("manifest.node=$4 != 目标 $T_REF 的 node pin $want_node（产物不是给这个版本编的）")
+        elif [ "$(jget node)" != unknown ] && [ "$4" != "$(jget node)" ]; then
+          ok "  manifest.node=$4 == 目标 $T_REF 的 pin；本机当前 pin $(jget node)（覆盖前会先预装目标 node）"
+        fi
+      elif [ "$(jget node)" != unknown ] && [ "$4" != "$(jget node)" ]; then
+        warn "  取不到目标 $T_REF 的 node pin；manifest.node=$4 != 本机 pin $(jget node) —— 不据此拦截"
+      fi
+    fi
   fi
   if is_desktop; then
     st="$ROOT/apps/desktop/release/linux-unpacked/resources/install-stamp.json"
@@ -404,12 +415,66 @@ apply_payload() {
 # CI 的 receipt 里 hash 是构建机算的：sourceHash 覆盖 .npmrc/源码树（构建过程自己会改 .npmrc），
 # prepared.nativeDeps 甚至与 CI 自己上传的目录都对不上 —— 跨机器永远为 false，桌面壳会白编一遍。
 # 所以覆盖后按本机源码树重签（hash 全部本地实算）；安全性由前面的 manifest.sha / 烘焙 stamp / HEAD 三重校验兜着。
+# 产物是按「目标 ref 的 pm/lock.json node pin」编的（跨版本升级时本机当前 pin 必然旧，
+# 实测 v1.0.6→v1.0.8 = 26.12.1→26.15.1）。用本机 pin 比 manifest.node 会假阴性。
+target_node_pin() {
+  local pin='unknown' tmp="$TMP/target-lock.json" u d x=()
+  [ -n "${TMP:-}" ] || tmp="${TMPDIR:-$HOME/.cache}/target-lock.json"
+  [ -n "$PX" ] && x=(-x "$PX")
+  d=$(git -C "$INSTALL_DIR" show "$T_SHA:pm/lock.json" 2>/dev/null || true)
+  if [ -n "$d" ]; then
+    pin=$(printf '%s' "$d" | python3 -c "import json,sys;print(json.load(sys.stdin)['packages']['node']['version'])" 2>/dev/null || echo unknown)
+  fi
+  if [ "$pin" = unknown ] || [ -z "${pin:-}" ]; then
+    for u in "https://raw.githubusercontent.com/$UPSTREAM/$T_SHA/pm/lock.json" \
+             "https://cdn.jsdelivr.net/gh/$UPSTREAM@$T_SHA/pm/lock.json"; do
+      rm -f "$tmp"
+      if curl -fsSL ${x[@]+"${x[@]}"} --connect-timeout 20 --retry 2 --retry-delay 2 -o "$tmp" "$u" 2>/dev/null; then
+        pin=$(python3 -c "import json;print(json.load(open('$tmp'))['packages']['node']['version'])" 2>/dev/null || echo unknown)
+      fi
+      [ -n "${pin:-}" ] && [ "$pin" != unknown ] && break
+      pin=unknown
+    done
+    rm -f "$tmp"
+  fi
+  printf '%s' "${pin:-unknown}"
+}
+
 find_node() {
-  local c
-  for c in "$HERMES_HOME"/tools/node-*-linux-*/bin/node; do
+  local c pin
+  # 实时读 pm/lock.json：源码树 checkout 到目标后 pin 已是目标版本的，探测时的旧值不可用
+  pin=$(python3 -c "import json;print(json.load(open('$INSTALL_DIR/pm/lock.json'))['packages']['node']['version'])" 2>/dev/null || true)
+  if [ -n "${pin:-}" ]; then
+    for c in "$HERMES_HOME"/tools/node-"$pin"-linux-*/bin/node; do
+      [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+    done
+  fi
+  # 按版本号数值倒序（字典序会把 26.9 排在 26.15 前面）
+  for c in $(ls -d "$HERMES_HOME"/tools/node-*-linux-*/bin/node 2>/dev/null | sort -Vr); do
     [ -x "$c" ] && { printf '%s' "$c"; return 0; }
   done
   command -v node 2>/dev/null || true
+}
+
+# 目标 node 必须先于重签就位：receipt 绑 process.versions.node，
+# 旧 node 签完再被 hermes update 升上去 → hostReceipt 不匹配 → build 段白编。
+ensure_tools_node() {
+  local pin exe lock_pin py
+  pin=$(target_node_pin)
+  [ "$pin" = unknown ] && { warn '  取不到目标 node pin → 跳过预装 node'; return 0; }
+  exe=$(ls "$HERMES_HOME"/tools/node-"$pin"-linux-*/bin/node 2>/dev/null | head -1)
+  if [ -n "${exe:-}" ] && [ -x "$exe" ]; then ok "  目标 node $pin 已在位"; return 0; fi
+  lock_pin=$(python3 -c "import json;print(json.load(open('$INSTALL_DIR/pm/lock.json'))['packages']['node']['version'])" 2>/dev/null || echo unknown)
+  if [ "$lock_pin" != "$pin" ]; then
+    warn "  源码树 pm/lock.json pin=$lock_pin != 目标 $pin → 跳过预装 node（hermes update 会升）"
+    return 0
+  fi
+  py=$(command -v python3 2>/dev/null || true)
+  [ -n "${py:-}" ] || { warn '  找不到 python3 → 跳过预装 node（重签会用旧 node）'; return 0; }
+  say "  预装目标 node $pin（pm install --tools-only）..."
+  ( cd "$INSTALL_DIR" && "$py" -m pm.cli install --tools-only ) >/dev/null 2>&1 || warn '  pm install 退出码非 0'
+  exe=$(ls "$HERMES_HOME"/tools/node-"$pin"-linux-*/bin/node 2>/dev/null | head -1)
+  if [ -n "${exe:-}" ] && [ -x "$exe" ]; then ok "  node $pin 已就位"; else warn "  目标 node $pin 仍未就位 → 重签会用旧 node，build 段可能重编"; fi
 }
 
 invoke_sign_receipts() {
@@ -709,6 +774,7 @@ backup
 if ! apply_payload; then
   warn '覆盖失败，正在回滚...'; rollback; die '已回滚到覆盖前状态'
 fi
+ensure_tools_node
 invoke_sign_receipts
 ok '覆盖完成'
 
